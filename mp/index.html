@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<script>/* load timeline */
+// Load timeline (ticket E3). tools/patch_web.py puts this at the top of
+// <head> in the exported page, so it runs before the engine script.
+//
+// It only observes. Every call it wraps (fetch, the WebAssembly compile
+// functions, the engine's init / preloadFile / start) is passed through
+// with the same arguments and its result is returned untouched.
+// All times are milliseconds since the navigation started (performance.now()).
+(function () {
+	'use strict';
+	function now() {
+		return performance.now();
+	}
+	var L = {
+		version: 1,
+		scriptAt: now(),
+		startUtc: new Date(performance.timeOrigin || (Date.now() - now())).toISOString(),
+		tabAtStart: document.visibilityState,
+		marks: [], // [name, ms], each name once
+		hidden: [], // [from ms, to ms], closed intervals
+		fetches: [], // GET requests made by scripts before the menu was ready
+		wasm: [], // calls to the WebAssembly compile functions
+		longTasks: [], // [start ms, duration ms] of main-thread tasks over 50 ms
+		longTasksSeen: false,
+		gl: { calls: {}, waitMs: 0, contexts: [] }, // shader work and getContext calls before the menu was ready
+		done: false,
+	};
+	window.brLoad = L;
+
+	// ---- time the tab was hidden
+	var hiddenSince = document.visibilityState === 'hidden' ? 0 : -1;
+	document.addEventListener('visibilitychange', function () {
+		var t = now();
+		if (document.visibilityState === 'hidden') {
+			if (hiddenSince < 0) {
+				hiddenSince = t;
+			}
+		} else if (hiddenSince >= 0) {
+			L.hidden.push([hiddenSince, t]);
+			hiddenSince = -1;
+		}
+	});
+	// Hidden intervals that began before `until` (ms), cut off at `until`.
+	L.hiddenUntil = function (until) {
+		var list = L.hidden.slice();
+		if (hiddenSince >= 0) {
+			list.push([hiddenSince, now()]);
+		}
+		var total = 0;
+		var parts = [];
+		for (var i = 0; i < list.length; i++) {
+			var a = list[i][0];
+			var b = Math.min(list[i][1], until);
+			if (b > a) {
+				total += b - a;
+				parts.push(Math.round(a) + '-' + Math.round(b));
+			}
+		}
+		return { total: total, count: parts.length, text: parts.length ? parts.join(', ') : 'none' };
+	};
+
+	L.mark = function (name) {
+		for (var i = 0; i < L.marks.length; i++) {
+			if (L.marks[i][0] === name) {
+				return;
+			}
+		}
+		L.marks.push([name, now()]);
+	};
+	L.at = function (name) {
+		for (var i = 0; i < L.marks.length; i++) {
+			if (L.marks[i][0] === name) {
+				return L.marks[i][1];
+			}
+		}
+		return -1;
+	};
+	document.addEventListener('DOMContentLoaded', function () {
+		L.mark('page_parsed');
+	});
+
+	// ---- main-thread tasks over 50 ms (Chrome and Edge report them)
+	var observer = null;
+	try {
+		if (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes && PerformanceObserver.supportedEntryTypes.indexOf('longtask') >= 0) {
+			observer = new PerformanceObserver(function (list) {
+				var entries = list.getEntries();
+				for (var i = 0; i < entries.length; i++) {
+					L.longTasks.push([entries[i].startTime, entries[i].duration]);
+				}
+			});
+			observer.observe({ type: 'longtask', buffered: true });
+			L.longTasksSeen = true;
+		}
+	} catch (e) {
+		observer = null;
+	}
+
+	// ---- requests made by scripts: status and headers as the page sees them
+	var realFetch = window.fetch;
+	if (typeof realFetch === 'function') {
+		window.fetch = function (input, init) {
+			var promise = realFetch.apply(window, arguments);
+			try {
+				var method = (init && init.method) || (input && input.method) || 'GET';
+				if (!L.done && String(method).toUpperCase() === 'GET') {
+					var rec = { url: typeof input === 'string' ? input : String((input && input.url) || input), at: now() };
+					L.fetches.push(rec);
+					promise.then(function (r) {
+						rec.headersAt = now();
+						rec.status = r.status;
+						rec.type = r.headers.get('content-type');
+						rec.encoding = r.headers.get('content-encoding');
+						rec.length = r.headers.get('content-length');
+					}, function (e) {
+						rec.error = String(e);
+					});
+				}
+			} catch (e) {
+				// (Observation only: never let it break the request.)
+			}
+			return promise;
+		};
+	}
+
+	// ---- how the engine's wasm is compiled
+	function watch(name, streaming) {
+		var real = WebAssembly[name];
+		if (typeof real !== 'function') {
+			return;
+		}
+		WebAssembly[name] = function (source) {
+			var rec = { how: name, streaming: streaming, at: now() };
+			L.wasm.push(rec);
+			try {
+				if (streaming) {
+					// What the compiler is handed: its content type, and whether it is
+					// the network response itself (it has a URL) or one built by a script.
+					Promise.resolve(source).then(function (r) {
+						rec.type = r.headers.get('content-type');
+						rec.url = r.url;
+					}, function () {});
+				} else if (source && source.byteLength) {
+					rec.bytes = source.byteLength;
+				}
+			} catch (e) {
+				// (Observation only.)
+			}
+			var promise = real.apply(WebAssembly, arguments);
+			promise.then(function () {
+				rec.end = now();
+				rec.ok = true;
+				L.mark('wasm_compiled');
+			}, function (e) {
+				rec.end = now();
+				rec.ok = false;
+				rec.error = String(e);
+			});
+			return promise;
+		};
+	}
+	if (window.WebAssembly) {
+		watch('instantiateStreaming', true);
+		watch('compileStreaming', true);
+		watch('instantiate', false);
+		watch('compile', false);
+	}
+
+	// ---- the renderer: when its WebGL context is made, and the time the page
+	// spends inside shader compile, link and the calls that wait for them.
+	// The wrappers are taken off again when the menu is ready (L.report), so
+	// nothing is wrapped while a match runs.
+	var unwrap = [];
+	function wrapMethod(proto, name, after) {
+		var real = proto && proto[name];
+		if (typeof real !== 'function') {
+			return;
+		}
+		proto[name] = function () {
+			var t = now();
+			var result = real.apply(this, arguments);
+			try {
+				after.call(this, now() - t, arguments, result);
+			} catch (e) {
+				// (Observation only.)
+			}
+			return result;
+		};
+		unwrap.push(function () {
+			proto[name] = real;
+		});
+	}
+	if (window.HTMLCanvasElement) {
+		wrapMethod(HTMLCanvasElement.prototype, 'getContext', function (took, args, result) {
+			// (The game's canvas is in the page; the engine script's feature test uses a loose one.)
+			if (L.gl.contexts.length < 8) {
+				L.gl.contexts.push([String(args[0]), now() - took, took, this.isConnected, !!result]);
+			}
+			if (result && this.isConnected && String(args[0]).indexOf('webgl') === 0) {
+				L.mark('gl_context_created');
+				L.gl.context = String(args[0]);
+			}
+		});
+	}
+	if (window.WebGL2RenderingContext) {
+		['compileShader', 'linkProgram', 'getShaderParameter', 'getProgramParameter', 'getShaderInfoLog', 'getProgramInfoLog',
+			'getUniformLocation', 'getAttribLocation', 'getUniformBlockIndex', 'getActiveUniform'].forEach(function (name) {
+			wrapMethod(WebGL2RenderingContext.prototype, name, function (took) {
+				L.gl.calls[name] = (L.gl.calls[name] || 0) + 1;
+				L.gl.waitMs += took;
+			});
+		});
+	}
+
+	// ---- the engine's own steps (called from the page's start script)
+	L.watchEngine = function (engine) {
+		L.mark('engine_script_ready');
+		var steps = { init: 'engine_ready', preloadFile: 'pack_loaded', start: 'engine_started' };
+		Object.keys(steps).forEach(function (name) {
+			var real = engine[name];
+			if (typeof real !== 'function') {
+				return;
+			}
+			engine[name] = function () {
+				L.mark(name === 'start' ? 'engine_start_called' : name + '_called');
+				var promise = real.apply(this, arguments);
+				if (promise && typeof promise.then === 'function') {
+					promise.then(function () {
+						L.mark(steps[name]);
+					}, function () {
+						L.mark(name + '_failed');
+					});
+				}
+				return promise;
+			};
+		});
+	};
+
+	// ---- the report: [key, text] pairs, in the order they are shown
+	function ms(t) {
+		return t < 0 ? 'not reached' : String(Math.round(t));
+	}
+	function fileName(url) {
+		var name = String(url).split('#')[0].split('?')[0].split('/').pop();
+		return name || 'index.html';
+	}
+	function fileLine(e) {
+		var sent = e.transferSize || 0;
+		var body = e.encodedBodySize || 0;
+		var size = e.decodedBodySize || 0;
+		var from;
+		if (e.deliveryType === 'cache' || (sent === 0 && size > 0)) {
+			from = 'from cache';
+		} else if (e.responseStatus === 304 || (sent > 0 && body > 0 && sent < body)) {
+			from = 'from cache after asking the server (not modified)';
+		} else if (sent === 0 && size === 0) {
+			from = 'source not reported by the browser';
+		} else {
+			from = 'from the network';
+		}
+		return size + ' bytes (' + body + ' as sent' + (body && body !== size ? ', compressed' : '') + '; ' + sent + ' over the network), ' + from
+			+ '; requested at ' + ms(e.startTime) + ' ms, first byte ' + ms(e.responseStart) + ' ms, complete ' + ms(e.responseEnd) + ' ms'
+			+ (e.responseStatus ? '; HTTP ' + e.responseStatus : '');
+	}
+	L.report = function () {
+		if (!L.done) {
+			L.done = true;
+			if (observer) {
+				try {
+					var left = observer.takeRecords();
+					for (var k = 0; k < left.length; k++) {
+						L.longTasks.push([left[k].startTime, left[k].duration]);
+					}
+					observer.disconnect();
+				} catch (e) {
+					// (Nothing to do.)
+				}
+			}
+			L.end = L.at('menu_ready') >= 0 ? L.at('menu_ready') : now();
+			for (var u = 0; u < unwrap.length; u++) {
+				unwrap[u]();
+			}
+			unwrap = [];
+		}
+		var out = [];
+		var i;
+		out.push(['load_timeline', 'version ' + L.version + '; times are milliseconds since the navigation started']);
+		out.push(['load_start_utc', L.startUtc]);
+		out.push(['load_tab_at_start', L.tabAtStart]);
+		out.push(['load_page_script_ms', ms(L.scriptAt)]);
+		out.push(['load_page_parsed_ms', ms(L.at('page_parsed'))]);
+		out.push(['load_engine_script_ready_ms', ms(L.at('engine_script_ready'))]);
+
+		// The compile call that produced the engine (the first one that worked, else the last tried).
+		var call = null;
+		for (i = 0; i < L.wasm.length; i++) {
+			if (L.wasm[i].ok && !call) {
+				call = L.wasm[i];
+			}
+		}
+		if (!call && L.wasm.length) {
+			call = L.wasm[L.wasm.length - 1];
+		}
+		out.push(['load_wasm_compile_start_ms', ms(call ? call.at : -1)]);
+		out.push(['load_wasm_compiled_ms', ms(call && call.ok ? call.end : -1)]);
+		var how = [];
+		for (i = 0; i < L.wasm.length; i++) {
+			var w = L.wasm[i];
+			how.push('WebAssembly.' + w.how + (w.streaming ? ' (streaming)' : ' (not streaming' + (w.bytes ? ', ' + w.bytes + ' bytes in memory' : '') + ')')
+				+ (w.ok ? ' succeeded' : w.ok === false ? ' FAILED: ' + w.error : ' did not finish')
+				+ ', ' + ms(w.at) + ' to ' + ms(w.end === undefined ? -1 : w.end) + ' ms'
+				+ (w.streaming ? '; content type given to the compiler: ' + (w.type || 'none')
+					+ '; response given to the compiler: ' + (w.url ? 'the network response for ' + fileName(w.url) : 'one built by the engine script from the fetched one (it has no URL)') : ''));
+		}
+		out.push(['load_wasm_compile', how.length ? how.join(' | ') : 'no WebAssembly compile call was seen']);
+		out.push(['load_engine_ready_ms', ms(L.at('engine_ready'))]);
+		out.push(['load_pack_loaded_ms', ms(L.at('pack_loaded'))]);
+		out.push(['load_engine_start_called_ms', ms(L.at('engine_start_called'))]);
+		out.push(['load_gl_context_created_ms', ms(L.at('gl_context_created'))]);
+		out.push(['load_game_ready_begin_ms', ms(L.at('game_ready_begin'))]);
+		out.push(['load_game_ready_end_ms', ms(L.at('game_ready_end'))]);
+		out.push(['load_engine_started_ms', ms(L.at('engine_started'))]);
+		out.push(['load_first_frame_ms', ms(L.at('first_frame'))]);
+		out.push(['load_menu_ready_ms', ms(L.at('menu_ready'))]);
+
+		var made = [];
+		for (i = 0; i < L.gl.contexts.length; i++) {
+			var c = L.gl.contexts[i];
+			made.push(c[0] + (c[3] ? ' on the game\'s canvas' : ' on a canvas outside the page (a feature test)') + ' at ' + ms(c[1]) + ' ms, took ' + Math.round(c[2]) + ' ms' + (c[4] ? '' : ', refused'));
+		}
+		out.push(['load_gl_contexts', made.length ? made.join(' | ') : 'no canvas context was asked for']);
+		out.push(['load_shader_wait_ms', ms(L.gl.waitMs)]);
+		out.push(['load_shaders', (L.gl.calls.compileShader || 0) + ' shaders compiled and ' + (L.gl.calls.linkProgram || 0) + ' programs linked before the menu was ready; '
+			+ Math.round(L.gl.waitMs) + ' ms spent inside the compile, link, status and lookup calls (' + (L.gl.context || 'no WebGL context seen') + ')']);
+
+		var hid = L.hiddenUntil(L.end);
+		out.push(['load_hidden_ms', ms(hid.total)]);
+		out.push(['load_hidden_intervals_ms', hid.text]);
+
+		if (L.longTasksSeen) {
+			var tasks = [];
+			var total = 0;
+			for (i = 0; i < L.longTasks.length; i++) {
+				if (L.longTasks[i][0] < L.end) {
+					tasks.push(L.longTasks[i]);
+					total += L.longTasks[i][1];
+				}
+			}
+			tasks.sort(function (a, b) {
+				return b[1] - a[1];
+			});
+			var top = [];
+			for (i = 0; i < tasks.length && i < 8; i++) {
+				top.push(Math.round(tasks[i][1]) + ' ms at ' + Math.round(tasks[i][0]) + ' ms');
+			}
+			out.push(['load_long_tasks_ms', ms(total)]);
+			out.push(['load_long_tasks', tasks.length + ' main-thread tasks over 50 ms before the menu was ready' + (top.length ? '; longest: ' + top.join(', ') : '')]);
+		} else {
+			out.push(['load_long_tasks', 'not reported by this browser']);
+		}
+
+		// Each file, from the browser's own resource timing.
+		var seen = {};
+		var nav = performance.getEntriesByType('navigation')[0];
+		if (nav) {
+			out.push(['load_file_' + fileName(nav.name), fileLine(nav)]);
+			seen[fileName(nav.name)] = true;
+		}
+		var res = performance.getEntriesByType('resource');
+		for (i = 0; i < res.length; i++) {
+			var name = fileName(res[i].name);
+			if (res[i].startTime < L.end && !seen[name]) {
+				seen[name] = true;
+				out.push(['load_file_' + name, fileLine(res[i])]);
+			}
+		}
+		// What the server said for the files the engine script fetched.
+		for (i = 0; i < L.fetches.length; i++) {
+			var f = L.fetches[i];
+			out.push(['load_http_' + fileName(f.url), f.error ? 'request failed: ' + f.error
+				: 'HTTP ' + f.status + '; content-type ' + (f.type || 'none') + '; content-encoding ' + (f.encoding || 'none')
+				+ '; content-length ' + (f.length || 'not given') + '; requested at ' + ms(f.at) + ' ms, headers at ' + ms(f.headersAt === undefined ? -1 : f.headersAt) + ' ms']);
+		}
+		return JSON.stringify(out);
+	};
+
+	// Hidden time since the page was opened, up to now (for each frame log).
+	L.hiddenNow = function () {
+		var hid = L.hiddenUntil(now());
+		return hid.count + ' times, ' + Math.round(hid.total) + ' ms in all' + (hid.count ? ' (' + hid.text + ' ms)' : '');
+	};
+}());
+		</script>
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<title>Battle Royale</title>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #242424;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script src="index.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":5067424,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+if (window.brLoad) { window.brLoad.watchEngine(engine); } /* load timeline */
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+
