@@ -26,7 +26,7 @@
 		wasm: [], // calls to the WebAssembly compile functions
 		longTasks: [], // [start ms, duration ms] of main-thread tasks over 50 ms
 		longTasksSeen: false,
-		gl: { calls: {}, waitMs: 0, contexts: [] }, // shader work and getContext calls before the menu was ready
+		gl: { calls: {}, waitMs: 0, contexts: [], programs: [] }, // shader work and getContext calls before the menu was ready
 		done: false,
 	};
 	window.brLoad = L;
@@ -206,15 +206,145 @@
 			}
 		});
 	}
+	// Dev options in the page address: "shaderlog" keeps the wrappers on after
+	// the menu is ready (to count what a match's loading screen builds);
+	// "shaderdump" also keeps every program's source text (L.shaderDump()).
+	var query = String(location.search || '');
+	var keepWatching = query.indexOf('shaderlog') >= 0 || query.indexOf('shaderdump') >= 0;
+	var keepSources = query.indexOf('shaderdump') >= 0;
+	// Each program linked: when, during which step, which of the engine's
+	// shaders it is and in which variant, and the time spent in the calls
+	// made for it and for its two shaders.
+	var shaderOf = typeof WeakMap === 'function' ? new WeakMap() : null; // shader -> { type, src, ms }
+	var programOf = shaderOf ? new WeakMap() : null; // program -> record in L.gl.programs
+	function lastMark(t) {
+		var name = 'page';
+		for (var i = 0; i < L.marks.length; i++) {
+			if (L.marks[i][1] <= t) {
+				name = L.marks[i][0];
+			}
+		}
+		return name;
+	}
+	// Which of the engine's shaders a fragment source is, told by names that
+	// only that shader uses, and the variant: its #define lines.
+	var KINDS = [
+		['canvas_data_block', '2D (canvas: menu, HUD, panels)'], ['CanvasData', '2D (canvas: menu, HUD, panels)'],
+		['scene_data_block', '3D scene'], ['SceneData', '3D scene'],
+		['sample_directions_mip', 'cubemap filter (sky reflections)'],
+		['sky_energy', 'sky'], ['radiance', 'sky'],
+		['luminance_multiplier', 'tone map and copy to screen'],
+		['mip_level', 'copy (the engine\'s texture copy and blur set)'],
+		['sourceFeed', 'camera feed copy'],
+		['gl_FragColor', 'one-texture copy in the old shader language'],
+		['void main() {\n\n}', 'skeleton and blend shapes (vertex work only, empty fragment shader)'],
+	];
+	function describe(src) {
+		var text = String(src || '');
+		var kind = 'other';
+		for (var i = 0; i < KINDS.length; i++) {
+			if (text.indexOf(KINDS[i][0]) >= 0) {
+				kind = KINDS[i][1];
+				break;
+			}
+		}
+		var defines = [];
+		var lines = text.split('\n', 80);
+		for (var k = 0; k < lines.length; k++) {
+			var m = /^#define\s+(\S+)/.exec(lines[k]);
+			if (m) {
+				defines.push(m[1]);
+			}
+		}
+		var hash = 5381;
+		for (var c = 0; c < text.length; c++) {
+			hash = ((hash * 33) ^ text.charCodeAt(c)) >>> 0;
+		}
+		return { kind: kind, defines: defines, bytes: text.length, hash: hash.toString(16) };
+	}
 	if (window.WebGL2RenderingContext) {
+		var glProto = WebGL2RenderingContext.prototype;
+		if (shaderOf) {
+			wrapMethod(glProto, 'createShader', function (took, args, result) {
+				if (result) {
+					shaderOf.set(result, { type: args[0], src: '', ms: 0 });
+				}
+			});
+			wrapMethod(glProto, 'shaderSource', function (took, args) {
+				var sh = shaderOf.get(args[0]);
+				if (sh) {
+					sh.src = String(args[1]);
+				}
+			});
+			wrapMethod(glProto, 'attachShader', function (took, args) {
+				var rec = programOf.get(args[0]);
+				if (!rec) {
+					rec = { shaders: [], ms: 0, at: -1 };
+					programOf.set(args[0], rec);
+				}
+				rec.shaders.push(args[1]);
+			});
+		}
 		['compileShader', 'linkProgram', 'getShaderParameter', 'getProgramParameter', 'getShaderInfoLog', 'getProgramInfoLog',
 			'getUniformLocation', 'getAttribLocation', 'getUniformBlockIndex', 'getActiveUniform'].forEach(function (name) {
-			wrapMethod(WebGL2RenderingContext.prototype, name, function (took) {
+			wrapMethod(glProto, name, function (took, args) {
 				L.gl.calls[name] = (L.gl.calls[name] || 0) + 1;
 				L.gl.waitMs += took;
+				if (!shaderOf) {
+					return;
+				}
+				var sh = shaderOf.get(args[0]);
+				if (sh) {
+					sh.ms += took;
+					return;
+				}
+				var rec = programOf.get(args[0]);
+				if (!rec) {
+					return;
+				}
+				rec.ms += took;
+				if (name === 'linkProgram' && rec.at < 0) {
+					rec.at = now() - took;
+					rec.step = lastMark(rec.at);
+					for (var i = 0; i < rec.shaders.length; i++) {
+						var part = shaderOf.get(rec.shaders[i]);
+						if (part && part.type === 35632) { // FRAGMENT_SHADER
+							rec.what = describe(part.src);
+							if (keepSources) {
+								rec.fragment = part.src;
+							}
+						} else if (part && keepSources) {
+							rec.vertex = part.src;
+						}
+					}
+					L.gl.programs.push(rec);
+				}
 			});
 		});
 	}
+	// Time in the calls for a program and its shaders, so far.
+	function programMs(rec) {
+		var total = rec.ms;
+		for (var i = 0; i < rec.shaders.length; i++) {
+			var part = shaderOf.get(rec.shaders[i]);
+			total += part ? part.ms : 0;
+		}
+		return total;
+	}
+	// Shader work since the page opened (dev, with "shaderlog": a match's
+	// loading screen is included, because the wrappers stay on).
+	L.shaderTotals = function () {
+		return (L.gl.calls.compileShader || 0) + ' shaders compiled and ' + (L.gl.calls.linkProgram || 0) + ' programs linked since the page was opened; '
+			+ Math.round(L.gl.waitMs) + ' ms inside the compile, link, status and lookup calls' + (keepWatching ? '' : ' (counted only up to the menu: the page was opened without "shaderlog")');
+	};
+	L.shaderDump = function () {
+		var out = [];
+		for (var i = 0; i < L.gl.programs.length; i++) {
+			var r = L.gl.programs[i];
+			out.push({ n: i + 1, at: r.at, step: r.step, ms: programMs(r), what: r.what, fragment: r.fragment || '', vertex: r.vertex || '' });
+		}
+		return JSON.stringify(out);
+	};
 
 	// ---- the engine's own steps (called from the page's start script)
 	L.watchEngine = function (engine) {
@@ -281,10 +411,13 @@
 				}
 			}
 			L.end = L.at('menu_ready') >= 0 ? L.at('menu_ready') : now();
-			for (var u = 0; u < unwrap.length; u++) {
-				unwrap[u]();
+			L.gl.atMenu = { shaders: L.gl.calls.compileShader || 0, programs: L.gl.calls.linkProgram || 0, waitMs: L.gl.waitMs, listed: L.gl.programs.length };
+			if (!keepWatching) {
+				for (var u = 0; u < unwrap.length; u++) {
+					unwrap[u]();
+				}
+				unwrap = [];
 			}
-			unwrap = [];
 		}
 		var out = [];
 		var i;
@@ -333,9 +466,33 @@
 			made.push(c[0] + (c[3] ? ' on the game\'s canvas' : ' on a canvas outside the page (a feature test)') + ' at ' + ms(c[1]) + ' ms, took ' + Math.round(c[2]) + ' ms' + (c[4] ? '' : ', refused'));
 		}
 		out.push(['load_gl_contexts', made.length ? made.join(' | ') : 'no canvas context was asked for']);
-		out.push(['load_shader_wait_ms', ms(L.gl.waitMs)]);
-		out.push(['load_shaders', (L.gl.calls.compileShader || 0) + ' shaders compiled and ' + (L.gl.calls.linkProgram || 0) + ' programs linked before the menu was ready; '
-			+ Math.round(L.gl.waitMs) + ' ms spent inside the compile, link, status and lookup calls (' + (L.gl.context || 'no WebGL context seen') + ')']);
+		var menu = L.gl.atMenu;
+		out.push(['load_shader_wait_ms', ms(menu.waitMs)]);
+		out.push(['load_shaders', menu.shaders + ' shaders compiled and ' + menu.programs + ' programs linked before the menu was ready; '
+			+ Math.round(menu.waitMs) + ' ms spent inside the compile, link, status and lookup calls (' + (L.gl.context || 'no WebGL context seen') + ')']);
+		// The programs by step and by which shader they are, then one line each.
+		var groups = {};
+		var order = [];
+		for (i = 0; i < menu.listed; i++) {
+			var pr = L.gl.programs[i];
+			var key = pr.step + ' | ' + (pr.what ? pr.what.kind : 'unknown');
+			if (!groups[key]) {
+				groups[key] = { n: 0, ms: 0 };
+				order.push(key);
+			}
+			groups[key].n += 1;
+			groups[key].ms += programMs(pr);
+		}
+		var parts = [];
+		for (i = 0; i < order.length; i++) {
+			parts.push(order[i] + ': ' + groups[order[i]].n + ' programs, ' + Math.round(groups[order[i]].ms) + ' ms');
+		}
+		out.push(['load_programs_by_step', parts.length ? '(after step | shader) ' + parts.join(' || ') : 'none listed']);
+		for (i = 0; i < menu.listed; i++) {
+			var one = L.gl.programs[i];
+			out.push(['load_program_' + (i < 9 ? '00' : i < 99 ? '0' : '') + (i + 1), 'linked at ' + ms(one.at) + ' ms, after step ' + one.step + '; ' + Math.round(programMs(one)) + ' ms in its calls; '
+				+ (one.what ? one.what.kind + '; fragment source ' + one.what.bytes + ' bytes, id ' + one.what.hash + '; variant: ' + (one.what.defines.length ? one.what.defines.join(' ') : 'no defines') : 'source not seen')]);
+		}
 
 		var hid = L.hiddenUntil(L.end);
 		out.push(['load_hidden_ms', ms(hid.total)]);
@@ -395,8 +552,75 @@
 	};
 }());
 		</script>
+		<script>/* browser keys */
+// Browser keys (ticket G4). Runs in the page, before the engine.
+//
+// The engine's page script cancels the browser's own action for every key
+// pressed while the game has the focus, whether the game reads the key or
+// not: on the i3, F5 did nothing. This listener sees each key first (capture
+// phase, on the window) and keeps from the engine the keys the game does not
+// read, so the browser acts on them as on any page: F5 reloads, F12 opens
+// the developer tools, Ctrl with + - 0 zooms, Ctrl+L goes to the address.
+//
+// Kept for the game: every key it reads, alone or with Ctrl held (Ctrl is
+// crouch: Ctrl+R must reload the weapon, not the page), and the editing keys
+// of its text fields (Ctrl or Cmd with V, C, X, A, Z, Y). Keys without Ctrl,
+// Cmd or Alt are all the game's (typing a name or a join link), except the
+// function keys.
+(function () {
+	'use strict';
+	// KeyboardEvent.code of every key the game reads: scripts/main.gd,
+	// scripts/game/game_session.gd, scripts/free_player.gd, scripts/audio_test.gd.
+	var GAME = {
+		KeyW: 1, KeyA: 1, KeyS: 1, KeyD: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1,
+		Space: 1, ShiftLeft: 1, ShiftRight: 1, ControlLeft: 1, ControlRight: 1, KeyC: 1,
+		KeyR: 1, KeyE: 1, KeyF: 1, KeyQ: 1, KeyG: 1, KeyH: 1, KeyM: 1, KeyT: 1,
+		Digit1: 1, Digit2: 1, Digit4: 1, Escape: 1, F11: 1, BracketLeft: 1, BracketRight: 1,
+		Enter: 1, NumpadEnter: 1,
+	};
+	// Editing a text field of the game with Ctrl or Cmd held.
+	var EDIT = {
+		KeyV: 1, KeyC: 1, KeyX: 1, KeyA: 1, KeyZ: 1, KeyY: 1, Backspace: 1, Delete: 1,
+		ArrowLeft: 1, ArrowRight: 1, Home: 1, End: 1, Insert: 1,
+	};
+	// True when the browser should have this key and the game should not.
+	function forBrowser(evt) {
+		var code = String(evt.code || '');
+		if (/^F\d+$/.test(code)) {
+			return !GAME[code];
+		}
+		// AltGr (on Windows it arrives as Ctrl and Alt together) types a character.
+		if ((evt.getModifierState && evt.getModifierState('AltGraph')) || (evt.ctrlKey && evt.altKey)) {
+			return false;
+		}
+		if (evt.metaKey) {
+			return !EDIT[code];
+		}
+		if (evt.ctrlKey) {
+			return !GAME[code] && !EDIT[code];
+		}
+		if (evt.altKey) {
+			return !GAME[code];
+		}
+		return false;
+	}
+	var keys = { passed: 0, forBrowser: forBrowser };
+	function sift(evt) {
+		var canvas = document.getElementById('canvas');
+		if (canvas && evt.target === canvas && forBrowser(evt)) {
+			// The engine's listener on the canvas never runs for this key, so
+			// nothing cancels what the browser does with it.
+			evt.stopImmediatePropagation();
+			keys.passed += 1;
+		}
+	}
+	window.addEventListener('keydown', sift, true);
+	window.addEventListener('keyup', sift, true);
+	window.brKeys = keys;
+})();
+		</script>
 		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
-		<title>Battle Royale</title>
+		<title>Relay Island</title>
 		<style>
 html, body, #canvas {
 	margin: 0;
@@ -504,7 +728,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":4977500,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":5110116,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 if (window.brLoad) { window.brLoad.watchEngine(engine); } /* load timeline */
